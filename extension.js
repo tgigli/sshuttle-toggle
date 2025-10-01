@@ -9,6 +9,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const CONFIG_PATH = GLib.build_filenamev([GLib.get_home_dir(), '.config', 'sshuttle-selector', 'config.yaml']);
+const SSHUTTLE_PATH = '/home/linuxbrew/.linuxbrew/bin/sshuttle';
 
 // Parse simple YAML (tunnels list only)
 function parseYAML(content) {
@@ -59,7 +60,7 @@ function loadTunnels() {
 }
 
 // Get active tunnel PID
-function getActiveTunnel() {
+function getActiveTunnel(tunnels) {
     try {
         const [success, stdout] = GLib.spawn_command_line_sync('ps aux');
         if (!success) return null;
@@ -76,7 +77,18 @@ function getActiveTunnel() {
                 const match = line.match(/-r\s+(\S+@\S+)/);
                 const destination = match ? match[1] : 'Unknown';
 
-                return {pid, destination};
+                // Find matching tunnel by destination
+                let tunnelName = null;
+                if (tunnels) {
+                    const activeTunnel = tunnels.find(t =>
+                        destination.includes(`${t.user}@${t.host}`)
+                    );
+                    if (activeTunnel) {
+                        tunnelName = activeTunnel.name;
+                    }
+                }
+
+                return {pid, destination, tunnelName};
             }
         }
     } catch (e) {
@@ -110,7 +122,7 @@ function startTunnel(tunnel) {
             }
         }
 
-        const cmd = `sshuttle -r ${tunnel.user}@${tunnel.host} ${tunnel.subnets} --daemon --ssh-cmd="${sshCmd}"`;
+        const cmd = `${SSHUTTLE_PATH} -r ${tunnel.user}@${tunnel.host} ${tunnel.subnets} --daemon --ssh-cmd="${sshCmd}"`;
 
         GLib.spawn_command_line_async(cmd);
         return true;
@@ -120,22 +132,17 @@ function startTunnel(tunnel) {
     }
 }
 
-// Quick Settings Toggle
+// Quick Settings Menu Toggle
 const SSHuttleToggle = GObject.registerClass(
-class SSHuttleToggle extends QuickSettings.SystemIndicator {
+class SSHuttleToggle extends QuickSettings.QuickMenuToggle {
     _init() {
-        super._init();
-
-        this._indicator = this._addIndicator();
-        this._indicator.icon_name = 'network-vpn-symbolic';
-
-        this._toggle = new QuickSettings.QuickToggle({
+        super._init({
             title: 'SSHuttle VPN',
             iconName: 'network-vpn-symbolic',
             toggleMode: true,
         });
 
-        this._toggle.connect('clicked', () => this._onToggleClicked());
+        this.connect('clicked', () => this._onToggleClicked());
 
         this._activeTunnel = null;
         this._tunnels = [];
@@ -146,6 +153,13 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
         // Check active tunnel on startup
         this._checkActiveTunnel();
 
+        // Update menu when it's opened to show current state
+        this.menu.connect('open-state-changed', (menu, isOpen) => {
+            if (isOpen) {
+                this._updateMenu();
+            }
+        });
+
         // Refresh every 3 seconds
         this._timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
             this._checkActiveTunnel();
@@ -153,13 +167,9 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
         });
     }
 
-    get quickSettingsItems() {
-        return [this._toggle];
-    }
-
     _updateMenu() {
         // Clear existing menu items
-        this._toggle.menu.removeAll();
+        this.menu.removeAll();
 
         // Load tunnels
         this._tunnels = loadTunnels();
@@ -167,38 +177,47 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
         if (this._tunnels.length === 0) {
             const item = new PopupMenu.PopupMenuItem('No tunnels configured');
             item.sensitive = false;
-            this._toggle.menu.addMenuItem(item);
+            this.menu.addMenuItem(item);
             return;
         }
 
+        // Check which tunnel is active
+        const active = getActiveTunnel(this._tunnels);
+        const activeTunnelName = active ? active.tunnelName : null;
+
         // Add tunnel items
         this._tunnels.forEach(tunnel => {
-            const item = new PopupMenu.PopupMenuItem(tunnel.name);
+            const isActive = activeTunnelName === tunnel.name;
+            const label = isActive ? `${tunnel.name} (connected)` : tunnel.name;
+            const item = new PopupMenu.PopupMenuItem(label);
+
+            if (isActive) {
+                item.setOrnament(PopupMenu.Ornament.CHECK);
+            }
+
             item.connect('activate', () => this._connectTunnel(tunnel));
-            this._toggle.menu.addMenuItem(item);
+            this.menu.addMenuItem(item);
         });
 
         // Add separator and disconnect option
-        this._toggle.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         const disconnectItem = new PopupMenu.PopupMenuItem('Disconnect');
         disconnectItem.connect('activate', () => this._disconnectTunnel());
-        this._toggle.menu.addMenuItem(disconnectItem);
+        this.menu.addMenuItem(disconnectItem);
     }
 
     _checkActiveTunnel() {
-        const active = getActiveTunnel();
+        const active = getActiveTunnel(this._tunnels);
 
         if (active) {
             this._activeTunnel = active;
-            this._toggle.checked = true;
-            this._toggle.subtitle = active.destination;
-            this._indicator.visible = true;
+            this.checked = true;
+            this.subtitle = active.tunnelName || active.destination;
         } else {
             this._activeTunnel = null;
-            this._toggle.checked = false;
-            this._toggle.subtitle = 'Disconnected';
-            this._indicator.visible = false;
+            this.checked = false;
+            this.subtitle = 'Disconnected';
         }
     }
 
@@ -208,7 +227,7 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
             this._disconnectTunnel();
         } else {
             // Open menu to select tunnel
-            this._toggle.menu.open();
+            this.menu.open();
         }
     }
 
@@ -227,7 +246,7 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
             });
         }
 
-        this._toggle.menu.close();
+        this.menu.close();
     }
 
     _disconnectTunnel() {
@@ -246,9 +265,33 @@ class SSHuttleToggle extends QuickSettings.SystemIndicator {
     }
 });
 
+// System Indicator
+const SSHuttleIndicator = GObject.registerClass(
+class SSHuttleIndicator extends QuickSettings.SystemIndicator {
+    _init() {
+        super._init();
+
+        this._indicator = this._addIndicator();
+        this._indicator.icon_name = 'network-vpn-symbolic';
+
+        this._toggle = new SSHuttleToggle();
+        this.quickSettingsItems.push(this._toggle);
+
+        // Show indicator when tunnel is active
+        this._toggle.connect('notify::checked', () => {
+            this._indicator.visible = this._toggle.checked;
+        });
+    }
+
+    destroy() {
+        this.quickSettingsItems.forEach(item => item.destroy());
+        super.destroy();
+    }
+});
+
 export default class SSHuttleToggleExtension extends Extension {
     enable() {
-        this._indicator = new SSHuttleToggle();
+        this._indicator = new SSHuttleIndicator();
         Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
     }
 
