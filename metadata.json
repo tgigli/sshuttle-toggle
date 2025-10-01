@@ -1,0 +1,11 @@
+{
+  "name": "SSHuttle Toggle",
+  "description": "Quick Settings toggle for managing sshuttle VPN tunnels",
+  "uuid": "sshuttle-toggle@gigli.com.br",
+  "shell-version": [
+    "45",
+    "46"
+  ],
+  "url": "https://github.com/tgigli/sshuttle-toggle",
+  "version": 1
+}
